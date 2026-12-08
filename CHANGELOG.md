@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-07
+
 ### Added
 - `FortiSIEMClient.cmdb_devices(organization=, include_ips=, exclude_ips=)` -> typed
   `CmdbDevice` list from the XML `cmdbDeviceInfo/devices`. A range that matches nothing
