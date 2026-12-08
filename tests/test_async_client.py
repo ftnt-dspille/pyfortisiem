@@ -239,3 +239,45 @@ def test_constructor_rejects_both_auth_modes():
 def test_constructor_rejects_no_auth_mode():
     with pytest.raises(ValueError):
         AsyncFortiSIEMClient("h")
+
+
+async def test_get_incident_without_window_sends_full_history_range():
+    """FortiSIEM rejects an incident query with no time range (code 255), so the
+    by-id lookup must always send one: epoch 0 through now by default."""
+    import time as _time
+
+    sent: list[dict] = []
+    fake = FakeFortiSIEM()
+    inner = fake.handler
+
+    def spy(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/pub/incident"):
+            sent.append(json.loads(request.content or b"{}"))
+        return inner(request)
+
+    fake.handler = spy  # type: ignore[method-assign]
+    before = int(_time.time() * 1000)
+    async with make_client(fake) as fsm:
+        inc = await fsm.get_incident(101)
+    after = int(_time.time() * 1000)
+    assert inc is not None and inc.incident_id == 101
+    body = sent[-1]
+    assert body["timeFrom"] == 0
+    assert before <= body["timeTo"] <= after
+
+
+async def test_get_incident_passes_an_explicit_window_through():
+    sent: list[dict] = []
+    fake = FakeFortiSIEM()
+    inner = fake.handler
+
+    def spy(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/pub/incident"):
+            sent.append(json.loads(request.content or b"{}"))
+        return inner(request)
+
+    fake.handler = spy  # type: ignore[method-assign]
+    async with make_client(fake) as fsm:
+        await fsm.get_incident(101, time_from=1700000000000, time_to=1700086400000)
+    assert sent[-1]["timeFrom"] == 1700000000000
+    assert sent[-1]["timeTo"] == 1700086400000

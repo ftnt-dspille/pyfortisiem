@@ -604,3 +604,54 @@ class TriageRun(_RawModel):
     @property
     def text(self) -> str:
         return "".join(self.messages)
+
+
+# --------------------------------------------------------------------------- #
+# CMDB (XML): /rest/cmdbDeviceInfo/devices and /device
+# --------------------------------------------------------------------------- #
+
+
+def _xml_bool(value: object) -> bool | None:
+    """FortiSIEM XML booleans are the strings ``true`` / ``false``."""
+    if value is None:
+        return None
+    return str(value).strip().lower() == "true"
+
+
+class CmdbDevice(BaseModel):
+    """One CMDB device from the XML ``cmdbDeviceInfo`` surface.
+
+    ``raw`` is the device element as an ``xmltodict``-shaped dict, kept whole so
+    callers that index the wire fields (interfaces, device type, ...) still can.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    name: str | None = None
+    access_ip: str | None = Field(default=None, alias="accessIp")
+    natural_id: str | None = Field(default=None, alias="naturalId")
+    approved: bool | None = None
+    unmanaged: bool | None = None
+    organization: str | None = None
+    device_vendor: str | None = None
+    device_model: str | None = None
+    device_version: str | None = None
+    raw: dict = Field(default_factory=dict)
+
+    @classmethod
+    def from_element(cls, device: dict) -> CmdbDevice:
+        """Build from the inner dict of one ``<device>`` element."""
+        org = device.get("organization")
+        device_type = device.get("deviceType") or {}
+        return cls(
+            name=device.get("name"),
+            accessIp=device.get("accessIp"),
+            naturalId=device.get("naturalId"),
+            approved=_xml_bool(device.get("approved")),
+            unmanaged=_xml_bool(device.get("unmanaged")),
+            organization=org.get("@name") if isinstance(org, dict) else None,
+            device_vendor=device_type.get("vendor") if isinstance(device_type, dict) else None,
+            device_model=device_type.get("model") if isinstance(device_type, dict) else None,
+            device_version=device_type.get("version") if isinstance(device_type, dict) else None,
+            raw=device,
+        )

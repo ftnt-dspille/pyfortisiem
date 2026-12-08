@@ -44,6 +44,7 @@ from .exceptions import FortiSIEMError, FortiSIEMMCPError
 from .models import (
     AIAnalysis,
     AIKeyDetails,
+    CmdbDevice,
     EntityContext,
     EntityContextQuery,
     EntityIncidentQuery,
@@ -67,6 +68,7 @@ from .models import (
     TriageStep,
     parse_risk_ranking,
 )
+from .xmlutil import xml_error, xml_to_dict
 
 # Non-literal constructs FortiSIEM sometimes leaks into Python-repr payloads
 # (e.g. ``get_iocs_by_incident_ids`` embeds ``datetime.datetime(...)`` /
@@ -134,6 +136,7 @@ class FortiSIEMClient:
         *,
         domain: str = "Super",
         verify: bool = False,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base = f"https://{host}".rstrip("/")
         self.phoenix = f"{self.base}/phoenix"
@@ -144,7 +147,8 @@ class FortiSIEMClient:
         # Basic-auth REST wants the org-qualified user, e.g. "super/admin".
         self._basic_user = f"{domain.lower()}/{username}"
         self._verify = verify
-        self._client = httpx.Client(verify=verify, timeout=30)
+        # ``transport`` is injectable for offline tests (httpx.MockTransport).
+        self._client = httpx.Client(verify=verify, timeout=30, transport=transport)
         self._session: httpx.Client | None = None
 
     # ---- flow #1: basic auth (public REST) ---------------------------------
@@ -154,6 +158,133 @@ class FortiSIEMClient:
         to ``/phoenix/rest`` (leading slash optional)."""
         url = f"{self.phoenix}/rest/{path.lstrip('/')}"
         return self._client.get(url, auth=(self._basic_user, self.password), params=params or None)
+
+    # ---- CMDB + event query over the XML surfaces --------------------------
+
+    def _xml_checked(self, r: httpx.Response, what: str) -> dict:
+        if not r.is_success:
+            raise FortiSIEMError(f"{r.status_code} on {what}: {r.text[:300]!r}")
+        return xml_to_dict(r.text)
+
+    def cmdb_devices(
+        self,
+        *,
+        organization: str | None = None,
+        include_ips: str | None = None,
+        exclude_ips: str | None = None,
+    ) -> list[CmdbDevice]:
+        """CMDB devices from ``/rest/cmdbDeviceInfo/devices``.
+
+        ``include_ips`` / ``exclude_ips`` take FortiSIEM's range syntax
+        (``192.0.2.1``, ``192.0.2.0-192.0.2.255``, comma-separated). A range that
+        matches nothing returns an empty list, not an error.
+        """
+        params = {
+            k: v
+            for k, v in {
+                "organization": organization,
+                "includeIps": include_ips,
+                "excludeIps": exclude_ips,
+            }.items()
+            if v
+        }
+        doc = self._xml_checked(
+            self.rest_get("cmdbDeviceInfo/devices", **params), "cmdbDeviceInfo/devices"
+        )
+        code, desc = xml_error(doc)
+        if code == "20":  # "no such device": an empty result, not a failure
+            return []
+        if code not in (None, "0"):
+            raise FortiSIEMError(f"cmdbDeviceInfo/devices error {code}: {desc}")
+        devices = doc.get("devices")
+        if not isinstance(devices, dict):  # <devices/> means no matches
+            return []
+        items = devices.get("device") or []
+        if isinstance(items, dict):
+            items = [items]
+        return [CmdbDevice.from_element(d) for d in items if isinstance(d, dict)]
+
+    def cmdb_device(
+        self, ip: str, *, organization: str | None = None, load_depend: bool = True
+    ) -> CmdbDevice | None:
+        """One CMDB device by access IP from ``/rest/cmdbDeviceInfo/device``.
+
+        ``None`` when no device is registered at that address.
+        """
+        params = {"ip": ip, "loadDepend": "true" if load_depend else "false"}
+        if organization:
+            params["organization"] = organization
+        doc = self._xml_checked(
+            self.rest_get("cmdbDeviceInfo/device", **params), "cmdbDeviceInfo/device"
+        )
+        code, desc = xml_error(doc)
+        if code == "20":
+            return None
+        if code not in (None, "0"):
+            raise FortiSIEMError(f"cmdbDeviceInfo/device error {code}: {desc}")
+        device = doc.get("device")
+        if not isinstance(device, dict):
+            raise FortiSIEMError(f"cmdbDeviceInfo/device returned no <device>: {doc!r}"[:300])
+        return CmdbDevice.from_element(device)
+
+    def submit_event_query(self, xml_payload: str) -> str:
+        """Submit a report-style event query (``/rest/query/eventQuery``).
+
+        Returns the query handle ``"<requestId>,<expireTime>"`` used by
+        :meth:`event_query_progress`, :meth:`wait_for_event_query` and
+        :meth:`event_query_results`.
+        """
+        r = self._client.post(
+            f"{self.phoenix}/rest/query/eventQuery",
+            auth=(self._basic_user, self.password),
+            content=xml_payload.encode("utf-8"),
+            headers={"Content-Type": "text/xml"},
+        )
+        doc = self._xml_checked(r, "POST query/eventQuery")
+        code, desc = xml_error(doc)
+        if code not in (None, "0"):
+            raise FortiSIEMError(f"eventQuery error {code}: {desc}")
+        response = doc.get("response") or {}
+        result = response.get("result") if isinstance(response, dict) else None
+        request_id = response.get("@requestId") if isinstance(response, dict) else None
+        expire = result.get("expireTime") if isinstance(result, dict) else None
+        if not request_id or not expire:
+            raise FortiSIEMError(f"eventQuery returned no requestId/expireTime: {r.text[:200]!r}")
+        return f"{request_id},{expire}"
+
+    def event_query_progress(self, query_id: str) -> int:
+        """Percent complete (0-100) of a submitted event query."""
+        doc = self._xml_checked(self.rest_get(f"query/progress/{query_id}"), "GET query/progress")
+        code, desc = xml_error(doc)
+        if code not in (None, "0"):
+            raise FortiSIEMError(f"query progress error {code}: {desc}")
+        result = (doc.get("response") or {}).get("result")
+        progress = result.get("progress") if isinstance(result, dict) else None
+        if progress is None:
+            raise FortiSIEMError(f"query progress missing from response: {doc!r}"[:300])
+        return int(progress)
+
+    def wait_for_event_query(
+        self, query_id: str, *, timeout: float = 30.0, interval: float = 2.0
+    ) -> None:
+        """Poll :meth:`event_query_progress` until it reaches 100 or ``timeout`` passes."""
+        waited = 0.0
+        while True:
+            if self.event_query_progress(query_id) >= 100:
+                return
+            if waited >= timeout:
+                raise FortiSIEMError(
+                    f"event query {query_id.split(',')[0]} still running after {timeout:.0f}s"
+                )
+            time.sleep(interval)
+            waited += interval
+
+    def event_query_results(self, query_id: str, *, begin: int = 0, end: int = 50) -> dict:
+        """A page of a completed event query, as the ``xmltodict``-shaped response dict
+        (``response`` -> ``result`` -> ``queryResult`` -> ``events`` -> ``event``)."""
+        return self._xml_checked(
+            self.rest_get(f"query/events/{query_id}/{begin}/{end}"), "GET query/events"
+        )
 
     def health(self, token: str | None = None) -> int:
         """System health summary status code. Works with basic auth or a bearer

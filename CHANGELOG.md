@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- `FortiSIEMClient.cmdb_devices(organization=, include_ips=, exclude_ips=)` -> typed
+  `CmdbDevice` list from the XML `cmdbDeviceInfo/devices`. A range that matches nothing
+  returns `[]`.
+- `FortiSIEMClient.cmdb_device(ip, organization=)` -> `CmdbDevice` or `None` when no
+  device is registered at that address (`cmdbDeviceInfo/device`).
+- `FortiSIEMClient.submit_event_query(xml)`, `event_query_progress(id)`,
+  `wait_for_event_query(id)` and `event_query_results(id, begin=, end=)` for the XML
+  `query/eventQuery` lifecycle. Results come back in the `xmltodict` shape.
+- `CmdbDevice` model; `raw` keeps the whole device element.
+- `FortiSIEMClient(..., transport=)` for offline tests.
+
+### Fixed
+- `AsyncFortiSIEMClient.get_incident()` sent no time range when none was given, and
+  FortiSIEM rejects that (`400 code 255`). With no window it now looks across all history
+  (`timeFrom` 0 through now). Pass `time_from` / `time_to` to narrow it.
+
 ## [0.2.0] - 2026-10-21
 
 ### Added

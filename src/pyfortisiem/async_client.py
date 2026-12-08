@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
 from types import TracebackType
 
 import httpx
@@ -347,13 +348,22 @@ class AsyncFortiSIEMClient:
     ) -> Incident | None:
         """Fetch a single incident by id. ``None`` if not found.
 
-        FortiSIEM requires a time range on incident queries; pass ``time_from`` /
-        ``time_to`` (epoch ms) covering when the incident was seen."""
-        payload: dict = {"filters": {"incidentId": [incident_id]}, "size": 1}
-        if time_from is not None:
-            payload["timeFrom"] = time_from
-        if time_to is not None:
-            payload["timeTo"] = time_to
+        FortiSIEM rejects every incident query that lacks both ends of a time
+        range (``400 code 255 "Incident query time range is required"``), even
+        when the query is by incident id. An incident id is unique, so with no
+        window given this looks across all history: ``time_from`` defaults to
+        epoch 0 and ``time_to`` to now. Pass a narrower window (epoch ms) to
+        scope the lookup."""
+        if time_from is None:
+            time_from = 0
+        if time_to is None:
+            time_to = int(time.time() * 1000)
+        payload: dict = {
+            "filters": {"incidentId": [incident_id]},
+            "size": 1,
+            "timeFrom": time_from,
+            "timeTo": time_to,
+        }
         body = await self._request("POST", "/pub/incident", json=payload)
         rows = body.get("data", []) if isinstance(body, dict) else []
         return Incident.model_validate(rows[0]) if rows else None
